@@ -375,10 +375,8 @@ class LiveGameController extends StateNotifier<LiveGameState> {
     ApiError? error;
     try {
       error = await _purchaseBulk(count);
-      if (error == null) {
-        ticketIds = List<int>.from(_lastConfirmedPurchaseTicketIds);
-        purchasedCount = ticketIds.length;
-      }
+      ticketIds = List<int>.from(_lastConfirmedPurchaseTicketIds);
+      purchasedCount = ticketIds.length;
     } finally {
       _purchaseFlowInProgress = false;
       if (!_disposed) state = state.copyWith(isPurchasingTicket: false);
@@ -498,6 +496,7 @@ class LiveGameController extends StateNotifier<LiveGameState> {
       _lastConfirmedPurchaseTicketIds = purchase.tickets.map((ticket) => ticket.id).toList(growable: false);
       _lastConfirmedPurchaseChargeMinor = purchase.chargedAmountMinor;
       _lastConfirmedPurchaseCurrency = purchase.currency;
+      final purchaseFailure = purchase.failure;
       await _removePendingPurchaseKey(accountId);
       if (_disposed) {
         return null;
@@ -513,7 +512,9 @@ class LiveGameController extends StateNotifier<LiveGameState> {
           ...state.allTickets,
           ...purchase.tickets.where((ticket) => !state.allTickets.any((item) => item.id == ticket.id)),
         ],
-        infoMessage: 'TICKET_PURCHASED',
+        infoMessage: purchaseFailure == null
+            ? 'TICKET_PURCHASED'
+            : 'TICKET_PURCHASE_PARTIAL',
       );
       try {
         await _loadSnapshotAndHistory(selectedTicketId: purchase.tickets.isEmpty ? null : purchase.tickets.last.id);
@@ -528,10 +529,12 @@ class LiveGameController extends StateNotifier<LiveGameState> {
           pendingPurchaseCount: null,
           purchaseOutcomeUncertain: false,
           purchaseRecoveryBlocked: false,
-          infoMessage: 'TICKET_PURCHASED',
+          infoMessage: purchaseFailure == null
+              ? 'TICKET_PURCHASED'
+              : 'TICKET_PURCHASE_PARTIAL',
         );
       }
-      return null;
+      return purchaseFailure;
     } catch (error) {
       if (_isAuthError(error)) {
         await _expireSession(reason: _sessionExpiryReason(error));
@@ -974,15 +977,14 @@ class LiveGameController extends StateNotifier<LiveGameState> {
       if (_disposed || snapshotGeneration != _snapshotGeneration) return;
     }
     var allTickets = state.allTickets;
-    final activeSession = !{
-      'OPEN',
-      'DRAFT',
-    }.contains(session.state.toUpperCase());
     if (ticketPage.content.length == ticketPage.totalElements) {
       allTickets = ticketPage.content;
-    } else if (activeSession || allTickets.length != ticketPage.totalElements) {
+    } else {
+      // The cached list can have the right count but still contain stale or
+      // duplicated entries. When the current page is incomplete, rebuild the
+      // full owned-ticket list from the server for every session state.
       final fetched = <TicketResponse>[];
-      for (var page = 0; page * 100 < ticketPage.totalElements; page++) {
+      for (var page = 0; ; page++) {
         final batch = await _repository.getMyTickets(
           sessionId,
           page: page,
@@ -990,12 +992,63 @@ class LiveGameController extends StateNotifier<LiveGameState> {
         );
         if (_disposed || snapshotGeneration != _snapshotGeneration) return;
         fetched.addAll(batch.content);
+        if (batch.last || batch.content.isEmpty) break;
       }
       allTickets = fetched;
     }
-    final selectedTicketIndex = selectedTicketId == null
+    // Purchases are confirmed by their response before the read model may
+    // reflect them. Keep locally confirmed, immutable ticket records while
+    // incorporating the freshest server representation for known IDs.
+    final mergedTickets = <int, TicketResponse>{
+      for (final ticket in state.allTickets) ticket.id: ticket,
+      for (final ticket in allTickets) ticket.id: ticket,
+    };
+    allTickets = mergedTickets.values.toList()
+      ..sort((a, b) => a.id.compareTo(b.id));
+
+    var selectedTicketIndex = selectedTicketId == null
         ? _clampSelectedTicketIndex(ticketPage)
         : _ticketIndexForId(ticketPage, selectedTicketId);
+    var selectedClaimPattern =
+        state.selectedClaimPattern ?? _defaultClaimPattern(session);
+    final openingClaimWindow =
+        session.state.toUpperCase() == 'CLOSED' &&
+        state.session?.state.toUpperCase() != 'CLOSED' &&
+        selectedTicketId == null;
+    if (openingClaimWindow) {
+      bool hasUnclaimedWinningPattern(TicketResponse ticket) =>
+          ticket.eligibleClaimPatterns.any(
+            (pattern) => !claimPage.content.any(
+              (claim) =>
+                  claim.ticketId == ticket.id &&
+                  claim.claimedPattern == pattern,
+            ),
+          );
+
+      final selected = selectedTicketIndex < ticketPage.content.length
+          ? ticketPage.content[selectedTicketIndex]
+          : null;
+      if (selected == null || !hasUnclaimedWinningPattern(selected)) {
+        final winnerIndex = ticketPage.content.indexWhere(
+          hasUnclaimedWinningPattern,
+        );
+        if (winnerIndex >= 0) selectedTicketIndex = winnerIndex;
+      }
+      if (selectedTicketIndex < ticketPage.content.length) {
+        final selected = ticketPage.content[selectedTicketIndex];
+        for (final pattern in selected.eligibleClaimPatterns) {
+          final alreadyClaimed = claimPage.content.any(
+            (claim) =>
+                claim.ticketId == selected.id &&
+                claim.claimedPattern == pattern,
+          );
+          if (!alreadyClaimed) {
+            selectedClaimPattern = pattern;
+            break;
+          }
+        }
+      }
+    }
 
     if (snapshotGeneration != _snapshotGeneration) {
       return;
@@ -1015,8 +1068,7 @@ class LiveGameController extends StateNotifier<LiveGameState> {
           .toList(),
       selectedTicketIndex: selectedTicketIndex,
       claimPage: claimPage,
-      selectedClaimPattern:
-          state.selectedClaimPattern ?? _defaultClaimPattern(session),
+      selectedClaimPattern: selectedClaimPattern,
       infoMessage: null,
       errorMessage: null,
     );
